@@ -146,3 +146,181 @@ type InteractionDropResult = Readonly<{
   sessionCommand: SessionCommand | null;
   accepted: boolean;
 }>;
+
+type AnalysisMode = "position-summary" | "best-trappy" | "piece-moves";
+
+type AnalysisRequest = Readonly<{
+  id: string;
+  fen: string;
+  ourSide: SessionSide;
+  mode: AnalysisMode;
+  pieceSquare?: SessionSquare;
+  maxLatencyMs: number;
+  allowBackgroundRefresh?: boolean;
+}>;
+
+type NormalizedScore =
+  | Readonly<{
+      kind: "cp";
+      value: number;
+    }>
+  | Readonly<{
+      kind: "mate";
+      ply: number;
+      forSide: "us" | "opponent";
+    }>;
+
+type CandidateMove = Readonly<{
+  uci: string;
+  san?: string;
+  score: NormalizedScore;
+  numericScore: number;
+  absoluteDelta: number;
+  moveDelta: number;
+  pv: readonly string[];
+}>;
+
+type ReplyCandidate = Readonly<{
+  uci: string;
+  score: NormalizedScore;
+  numericScore: number;
+  absoluteDelta: number;
+  replyDelta: number;
+  pv: readonly string[];
+}>;
+
+type PieceMoveAnalysis = Readonly<{
+  uci: string;
+  moveDelta: number;
+  opponentSecondBestDelta: Readonly<{
+    numeric: number;
+    score: NormalizedScore;
+  }>;
+}>;
+
+type AnalysisResult = Readonly<{
+  requestId: string;
+  mode: AnalysisMode;
+  cacheKey: string;
+  fromCache: boolean;
+  complete: boolean;
+  supersedesRequestId?: string;
+  bestMove?: CandidateMove;
+  candidates?: readonly CandidateMove[];
+  bestTrappyMove?: CandidateMove;
+  opponentReplies?: readonly ReplyCandidate[];
+  pieceMoves?: readonly PieceMoveAnalysis[];
+}>;
+
+type AnalysisCacheEntry = Readonly<{
+  cacheKey: string;
+  mode: AnalysisMode;
+  timestamp: number;
+  complete: boolean;
+  result: AnalysisResult;
+}>;
+
+type UciRawScore =
+  | Readonly<{
+      kind: "cp";
+      value: number;
+    }>
+  | Readonly<{
+      kind: "mate";
+      value: number;
+    }>;
+
+type UciInfoSnapshot = Readonly<{
+  depth: number;
+  multipv: number;
+  score: UciRawScore;
+  pv: readonly string[];
+}>;
+
+type UciSearchParams = Readonly<{
+  searchId: string;
+  fen: string;
+  multipv: number;
+  budgetMs: number;
+  searchMoves?: readonly string[];
+}>;
+
+type UciSearchResult = Readonly<{
+  searchId: string;
+  bestMove: string | null;
+  lines: readonly UciInfoSnapshot[];
+  complete: boolean;
+}>;
+
+type EngineOptions = Readonly<{
+  analyseMode: boolean;
+  threads: number;
+  hash: number;
+}>;
+
+type EngineWorkerRequest =
+  | Readonly<{
+      type: "init";
+      options?: Partial<EngineOptions>;
+    }>
+  | Readonly<{
+      type: "search";
+      params: UciSearchParams;
+    }>
+  | Readonly<{
+      type: "cancel";
+      searchId?: string;
+    }>
+  | Readonly<{
+      type: "dispose";
+    }>;
+
+type EngineWorkerEvent =
+  | Readonly<{
+      type: "ready";
+      recovered: boolean;
+    }>
+  | Readonly<{
+      type: "info";
+      result: UciSearchResult;
+    }>
+  | Readonly<{
+      type: "bestmove";
+      result: UciSearchResult;
+    }>
+  | Readonly<{
+      type: "error";
+      kind:
+        | "engine-startup-failure"
+        | "engine-timeout"
+        | "malformed-uci-output"
+        | "cancelled-request";
+      message: string;
+      searchId?: string;
+    }>;
+
+type EngineRuntime = Readonly<{
+  ensureReady: () => Promise<void>;
+  search: (
+    params: UciSearchParams,
+    callbacks?: Readonly<{
+      onInfo?: (result: UciSearchResult) => void;
+    }>,
+  ) => Promise<UciSearchResult>;
+  cancel: (searchId?: string) => Promise<void>;
+  dispose: () => Promise<void>;
+}>;
+
+type EngineAnalysisExecution = Readonly<{
+  completed: Promise<AnalysisResult | null>;
+  cancel: () => Promise<void>;
+}>;
+
+type EngineService = Readonly<{
+  analyze: (
+    request: AnalysisRequest,
+    onResult?: (result: AnalysisResult) => void,
+  ) => EngineAnalysisExecution;
+  getCachedResult: (request: AnalysisRequest) => AnalysisResult | null;
+  dispose: () => Promise<void>;
+}>;
