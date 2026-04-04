@@ -1,29 +1,36 @@
 import { useEffect, useMemo, useState } from "react";
 import { createEngineService } from "../../engine/service";
 import { buildAnalysisCacheKey } from "../../engine/cache";
+import { selectInteractionEligiblePieceFocusSquare } from "../interaction/controller";
 import {
   selectSessionBoardLockEligibility,
+  selectSessionLegalMoves,
   selectSessionPosition,
   selectSessionSelectedSide,
 } from "../session/selectors";
 
 const POSITION_DEBOUNCE_MS = 100;
+const PIECE_DEBOUNCE_MS = 100;
 
-const IDLE_SNAPSHOT: AnalysisSnapshot = {
-  family: "position",
-  requestId: null,
-  mode: null,
-  cacheKey: null,
-  result: null,
-  loading: false,
-  refreshing: false,
-  fromCache: false,
-  complete: false,
-  error: null,
-};
+function createIdleSnapshot(family: AnalysisRequestFamily): AnalysisSnapshot {
+  return {
+    family,
+    requestId: null,
+    mode: null,
+    cacheKey: null,
+    pieceSquare: null,
+    result: null,
+    loading: false,
+    refreshing: false,
+    fromCache: false,
+    complete: false,
+    error: null,
+  };
+}
 
 const IDLE_COORDINATOR_STATE: AnalysisCoordinatorState = {
-  position: IDLE_SNAPSHOT,
+  position: createIdleSnapshot("position"),
+  piece: createIdleSnapshot("piece"),
 };
 
 export class AnalysisCoordinator {
@@ -33,11 +40,17 @@ export class AnalysisCoordinator {
     (state: AnalysisCoordinatorState) => void
   >();
 
-  private debounceHandle: unknown = null;
+  private positionDebounceHandle: unknown = null;
 
-  private activeExecution: EngineAnalysisExecution | null = null;
+  private pieceDebounceHandle: unknown = null;
 
-  private latestContextKey: string | null = null;
+  private activePositionExecution: EngineAnalysisExecution | null = null;
+
+  private activePieceExecution: EngineAnalysisExecution | null = null;
+
+  private latestPositionContextKey: string | null = null;
+
+  private latestPieceContextKey: string | null = null;
 
   private requestSequence = 0;
 
@@ -68,100 +81,145 @@ export class AnalysisCoordinator {
   public updateSession(sessionState: SessionState): void {
     const request = buildPositionAnalysisRequest(
       sessionState,
-      this.requestSequence + 1,
+      this.nextRequestId("position"),
     );
-    const contextKey = `${request.fen}|${request.ourSide}|${request.mode}`;
+    const contextKey = buildAnalysisCacheKey(request);
 
-    if (this.latestContextKey === contextKey) {
+    if (this.latestPositionContextKey === contextKey) {
       return;
     }
 
-    this.latestContextKey = contextKey;
-    this.requestSequence += 1;
+    this.latestPositionContextKey = contextKey;
 
-    void this.activeExecution?.cancel();
-    this.activeExecution = null;
+    this.cancelPositionWork();
+    this.resetPieceSnapshot();
 
-    if (this.debounceHandle !== null) {
-      this.scheduler.clearTimeout(this.debounceHandle);
-      this.debounceHandle = null;
-    }
-
-    this.publish({
-      position: {
-        ...IDLE_SNAPSHOT,
-        family: "position",
-        requestId: request.id,
-        mode: request.mode,
-        cacheKey: buildAnalysisCacheKey(request),
-        loading: true,
-      },
+    this.publishPosition({
+      family: "position",
+      requestId: request.id,
+      mode: request.mode,
+      cacheKey: contextKey,
+      pieceSquare: null,
+      result: null,
+      loading: true,
+      refreshing: false,
+      fromCache: false,
+      complete: false,
+      error: null,
     });
 
-    this.debounceHandle = this.scheduler.setTimeout(() => {
+    this.positionDebounceHandle = this.scheduler.setTimeout(() => {
       this.startPositionAnalysis(request);
     }, POSITION_DEBOUNCE_MS);
   }
 
-  public async dispose(): Promise<void> {
-    if (this.debounceHandle !== null) {
-      this.scheduler.clearTimeout(this.debounceHandle);
-      this.debounceHandle = null;
+  public updatePieceFocus(
+    sessionState: SessionState,
+    interactionState: InteractionState,
+  ): void {
+    const focusSquare = selectInteractionEligiblePieceFocusSquare(
+      interactionState,
+      sessionState,
+    );
+
+    if (!focusSquare) {
+      this.resetPieceSnapshot();
+      return;
     }
 
-    await this.activeExecution?.cancel();
-    this.activeExecution = null;
+    const request = buildPieceAnalysisRequest(
+      sessionState,
+      focusSquare,
+      this.nextRequestId("piece"),
+    );
+    const contextKey = buildAnalysisCacheKey(request);
+
+    if (this.latestPieceContextKey === contextKey) {
+      return;
+    }
+
+    const expectedMoveCount = selectSessionLegalMoves(sessionState).filter(
+      (move) => move.from === focusSquare,
+    ).length;
+
+    this.latestPieceContextKey = contextKey;
+    this.cancelPieceWork();
+
+    this.publishPiece({
+      family: "piece",
+      requestId: request.id,
+      mode: request.mode,
+      cacheKey: contextKey,
+      pieceSquare: focusSquare,
+      result: null,
+      loading: true,
+      refreshing: false,
+      fromCache: false,
+      complete: false,
+      error: null,
+    });
+
+    this.pieceDebounceHandle = this.scheduler.setTimeout(() => {
+      this.startPieceAnalysis(request, focusSquare, expectedMoveCount);
+    }, PIECE_DEBOUNCE_MS);
+  }
+
+  public async dispose(): Promise<void> {
+    this.cancelPositionWork();
+    this.cancelPieceWork();
+
+    await Promise.allSettled([
+      this.activePositionExecution?.cancel(),
+      this.activePieceExecution?.cancel(),
+    ]);
+
+    this.activePositionExecution = null;
+    this.activePieceExecution = null;
   }
 
   private startPositionAnalysis(request: AnalysisRequest): void {
-    this.debounceHandle = null;
+    this.positionDebounceHandle = null;
 
     const execution = this.engineService.analyze(request, (result) => {
       if (this.state.position.requestId !== request.id) {
         return;
       }
 
-      this.publish({
-        position: {
+      this.publishPosition({
+        family: "position",
+        requestId: request.id,
+        mode: request.mode,
+        cacheKey: result.cacheKey,
+        pieceSquare: null,
+        result,
+        loading: false,
+        refreshing: result.fromCache || !result.complete,
+        fromCache: result.fromCache,
+        complete: result.complete,
+        error: null,
+      });
+    });
+
+    this.activePositionExecution = execution;
+
+    void execution.completed
+      .then((result) => {
+        if (this.state.position.requestId !== request.id || result === null) {
+          return;
+        }
+
+        this.publishPosition({
           family: "position",
           requestId: request.id,
           mode: request.mode,
           cacheKey: result.cacheKey,
+          pieceSquare: null,
           result,
           loading: false,
-          refreshing: result.fromCache || !result.complete,
+          refreshing: false,
           fromCache: result.fromCache,
           complete: result.complete,
           error: null,
-        },
-      });
-    });
-
-    this.activeExecution = execution;
-
-    void execution.completed
-      .then((result) => {
-        if (this.state.position.requestId !== request.id) {
-          return;
-        }
-
-        if (result === null) {
-          return;
-        }
-
-        this.publish({
-          position: {
-            family: "position",
-            requestId: request.id,
-            mode: request.mode,
-            cacheKey: result.cacheKey,
-            result,
-            loading: false,
-            refreshing: false,
-            fromCache: result.fromCache,
-            complete: result.complete,
-            error: null,
-          },
         });
       })
       .catch((error: unknown) => {
@@ -169,15 +227,138 @@ export class AnalysisCoordinator {
           return;
         }
 
-        this.publish({
-          position: {
-            ...this.state.position,
-            loading: false,
-            refreshing: false,
-            error: error instanceof Error ? error.message : "Analysis failed.",
-          },
+        this.publishPosition({
+          ...this.state.position,
+          loading: false,
+          refreshing: false,
+          error: error instanceof Error ? error.message : "Analysis failed.",
         });
       });
+  }
+
+  private startPieceAnalysis(
+    request: AnalysisRequest,
+    focusSquare: SessionSquare,
+    expectedMoveCount: number,
+  ): void {
+    this.pieceDebounceHandle = null;
+
+    const execution = this.engineService.analyze(request, (result) => {
+      if (this.state.piece.requestId !== request.id) {
+        return;
+      }
+
+      if (!isPublishablePieceResult(result, expectedMoveCount)) {
+        return;
+      }
+
+      this.publishPiece({
+        family: "piece",
+        requestId: request.id,
+        mode: request.mode,
+        cacheKey: result.cacheKey,
+        pieceSquare: focusSquare,
+        result,
+        loading: false,
+        refreshing: result.fromCache,
+        fromCache: result.fromCache,
+        complete: result.complete,
+        error: null,
+      });
+    });
+
+    this.activePieceExecution = execution;
+
+    void execution.completed
+      .then((result) => {
+        if (this.state.piece.requestId !== request.id || result === null) {
+          return;
+        }
+
+        if (!isPublishablePieceResult(result, expectedMoveCount)) {
+          return;
+        }
+
+        this.publishPiece({
+          family: "piece",
+          requestId: request.id,
+          mode: request.mode,
+          cacheKey: result.cacheKey,
+          pieceSquare: focusSquare,
+          result,
+          loading: false,
+          refreshing: false,
+          fromCache: result.fromCache,
+          complete: result.complete,
+          error: null,
+        });
+      })
+      .catch((error: unknown) => {
+        if (this.state.piece.requestId !== request.id) {
+          return;
+        }
+
+        this.publishPiece({
+          ...this.state.piece,
+          loading: false,
+          refreshing: false,
+          error: error instanceof Error ? error.message : "Analysis failed.",
+        });
+      });
+  }
+
+  private nextRequestId(family: AnalysisRequestFamily): string {
+    this.requestSequence += 1;
+    return `${family}-${this.requestSequence}`;
+  }
+
+  private cancelPositionWork(): void {
+    if (this.positionDebounceHandle !== null) {
+      this.scheduler.clearTimeout(this.positionDebounceHandle);
+      this.positionDebounceHandle = null;
+    }
+
+    void this.activePositionExecution?.cancel();
+    this.activePositionExecution = null;
+  }
+
+  private cancelPieceWork(): void {
+    if (this.pieceDebounceHandle !== null) {
+      this.scheduler.clearTimeout(this.pieceDebounceHandle);
+      this.pieceDebounceHandle = null;
+    }
+
+    void this.activePieceExecution?.cancel();
+    this.activePieceExecution = null;
+  }
+
+  private resetPieceSnapshot(): void {
+    const wasActive =
+      this.latestPieceContextKey !== null ||
+      this.state.piece.loading ||
+      this.state.piece.result !== null ||
+      this.state.piece.error !== null;
+
+    this.latestPieceContextKey = null;
+    this.cancelPieceWork();
+
+    if (wasActive) {
+      this.publishPiece(createIdleSnapshot("piece"));
+    }
+  }
+
+  private publishPosition(snapshot: AnalysisSnapshot): void {
+    this.publish({
+      ...this.state,
+      position: snapshot,
+    });
+  }
+
+  private publishPiece(snapshot: AnalysisSnapshot): void {
+    this.publish({
+      ...this.state,
+      piece: snapshot,
+    });
   }
 
   private publish(state: AnalysisCoordinatorState): void {
@@ -191,6 +372,7 @@ export class AnalysisCoordinator {
 
 export function useAnalysisCoordinator(
   sessionState: SessionState,
+  interactionState: InteractionState,
 ): AnalysisCoordinatorState {
   const coordinator = useMemo(
     () => new AnalysisCoordinator(createEngineService()),
@@ -204,6 +386,9 @@ export function useAnalysisCoordinator(
   useEffect(() => {
     coordinator.updateSession(sessionState);
   }, [coordinator, sessionState]);
+  useEffect(() => {
+    coordinator.updatePieceFocus(sessionState, interactionState);
+  }, [coordinator, interactionState, sessionState]);
   useEffect(
     () => () => {
       void coordinator.dispose();
@@ -218,6 +403,12 @@ export function selectPositionAnalysisSnapshot(
   state: AnalysisCoordinatorState,
 ): AnalysisSnapshot {
   return state.position;
+}
+
+export function selectPieceAnalysisSnapshot(
+  state: AnalysisCoordinatorState,
+): AnalysisSnapshot {
+  return state.piece;
 }
 
 export function selectEvaluationBarState(
@@ -248,10 +439,9 @@ export function selectEvaluationBarState(
   }
 
   const pawns = bestScore.value / 100;
-  const sign = pawns > 0 ? "+" : pawns < 0 ? "-" : "";
 
   return {
-    label: `${sign}${Math.abs(pawns).toFixed(1)}`.replace(/^$/, "0.0"),
+    label: `${pawns >= 0 ? "+" : "-"}${Math.abs(pawns).toFixed(1)}`,
     numericScore,
   };
 }
@@ -294,21 +484,90 @@ export function selectDefaultBoardArrows(
   ];
 }
 
+export function selectPieceBoardArrows(
+  snapshot: AnalysisSnapshot,
+): readonly Readonly<{
+  startSquare: string;
+  endSquare: string;
+  color: string;
+}>[] {
+  return (snapshot.result?.pieceMoves ?? []).map((pieceMove) =>
+    toArrow(pieceMove.uci, "rgba(162, 170, 180, 0.84)"),
+  );
+}
+
+export function selectActionableGreenReplyArrows(
+  snapshot: AnalysisSnapshot,
+  sessionState: SessionState,
+): readonly Readonly<{
+  uci: string;
+  startSquare: string;
+  endSquare: string;
+  color: string;
+}>[] {
+  if (
+    selectSessionBoardLockEligibility(sessionState) ||
+    snapshot.mode !== "best-trappy"
+  ) {
+    return [];
+  }
+
+  const position = selectSessionPosition(sessionState);
+  const selectedSide = selectSessionSelectedSide(sessionState);
+
+  if (position.turn !== selectedSide) {
+    return [];
+  }
+
+  return (snapshot.result?.opponentReplies ?? []).map((reply) => ({
+    uci: reply.uci,
+    ...toArrow(reply.uci, "rgba(114, 221, 135, 0.82)"),
+  }));
+}
+
 function buildPositionAnalysisRequest(
   sessionState: SessionState,
-  requestSequence: number,
+  requestId: string,
 ): AnalysisRequest {
   const position = selectSessionPosition(sessionState);
   const selectedSide = selectSessionSelectedSide(sessionState);
 
   return {
-    id: `position-${requestSequence}`,
+    id: requestId,
     fen: position.fen,
     ourSide: selectedSide,
     mode: position.turn === selectedSide ? "best-trappy" : "position-summary",
     maxLatencyMs: position.turn === selectedSide ? 400 : 250,
     allowBackgroundRefresh: true,
   };
+}
+
+function buildPieceAnalysisRequest(
+  sessionState: SessionState,
+  pieceSquare: SessionSquare,
+  requestId: string,
+): AnalysisRequest {
+  const position = selectSessionPosition(sessionState);
+  const selectedSide = selectSessionSelectedSide(sessionState);
+
+  return {
+    id: requestId,
+    fen: position.fen,
+    ourSide: selectedSide,
+    mode: "piece-moves",
+    pieceSquare,
+    maxLatencyMs: 250,
+    allowBackgroundRefresh: true,
+  };
+}
+
+function isPublishablePieceResult(
+  result: AnalysisResult,
+  expectedMoveCount: number,
+): boolean {
+  return (
+    result.complete && (result.pieceMoves?.length ?? 0) === expectedMoveCount
+  );
 }
 
 function toArrow(

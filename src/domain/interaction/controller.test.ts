@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { createApplyMoveCommand } from "../session/commands";
+import {
+  createApplyMoveCommand,
+  createCommitTwoPlyCommand,
+} from "../session/commands";
 import { createInitialSessionState } from "../session/model";
 import {
   applyInteractionTransition,
   createInitialInteractionState,
   handleInteractionBreadcrumbClick,
+  handleInteractionGreenReplyClick,
   handleInteractionPieceClick,
   handleInteractionPieceDragStart,
   handleInteractionPieceDrop,
@@ -12,6 +16,7 @@ import {
   handleInteractionPromotionConfirm,
   handleInteractionSideFlip,
   handleInteractionSquareClick,
+  selectInteractionEligiblePieceFocusSquare,
   reconcileInteractionState,
   selectInteractionPieceFocusSquare,
 } from "./controller";
@@ -101,6 +106,25 @@ describe("interaction controller", () => {
     expect(move.sessionCommand).toEqual(
       createApplyMoveCommand({ from: "e2", to: "e4" }),
     );
+  });
+
+  it("clears phone piece focus when the selected piece is tapped again", () => {
+    const sessionState = createInitialSessionState();
+    const interactionState = createInitialInteractionState("phone");
+
+    const selection = handleInteractionPieceClick(
+      interactionState,
+      sessionState,
+      "e2",
+    );
+    const cleared = handleInteractionPieceClick(
+      selection.interactionState,
+      sessionState,
+      "e2",
+    );
+
+    expect(cleared.sessionCommand).toBeNull();
+    expect(cleared.interactionState.selectedPieceSquare).toBeNull();
   });
 
   it("opens, confirms, and cancels promotion interaction", () => {
@@ -193,5 +217,100 @@ describe("interaction controller", () => {
     );
 
     expect(unchanged).toBe(interactionState);
+  });
+
+  it("exposes eligible piece focus only for our-turn, our-side pieces", () => {
+    const sessionState = createInitialSessionState();
+    const hovered = {
+      ...createInitialInteractionState(),
+      hoveredPieceSquare: "e2" as SessionSquare,
+    };
+
+    expect(
+      selectInteractionEligiblePieceFocusSquare(hovered, sessionState),
+    ).toBe("e2");
+
+    const flippedSession = {
+      ...sessionState,
+      selectedSide: "b" as SessionSide,
+    };
+
+    expect(
+      selectInteractionEligiblePieceFocusSquare(hovered, flippedSession),
+    ).toBeNull();
+  });
+
+  it("commits green-arrow two-ply only when the active best-trappy snapshot matches the current position", () => {
+    const sessionState = createInitialSessionState({
+      fen: "r1bqkbnr/pppp1ppp/2n5/4p3/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2",
+      selectedSide: "w",
+    });
+    const interactionState = createInitialInteractionState();
+    const activeSnapshot: AnalysisSnapshot = {
+      family: "position",
+      requestId: "position-3",
+      mode: "best-trappy",
+      cacheKey:
+        "r1bqkbnr/pppp1ppp/2n5/4p3/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2|our:w|mode:best-trappy",
+      pieceSquare: null,
+      result: {
+        requestId: "position-3",
+        mode: "best-trappy",
+        cacheKey:
+          "r1bqkbnr/pppp1ppp/2n5/4p3/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2|our:w|mode:best-trappy",
+        fromCache: false,
+        complete: true,
+        bestTrappyMove: {
+          uci: "f3e5",
+          san: "Nxe5",
+          score: { kind: "cp", value: 42 },
+          numericScore: 42,
+          absoluteDelta: 0,
+          moveDelta: 0,
+          pv: ["f3e5"],
+        },
+        opponentReplies: [
+          {
+            uci: "c6e5",
+            score: { kind: "cp", value: 5 },
+            numericScore: 5,
+            absoluteDelta: 0,
+            replyDelta: 0,
+            pv: ["c6e5"],
+          },
+        ],
+      },
+      loading: false,
+      refreshing: false,
+      fromCache: false,
+      complete: true,
+      error: null,
+    };
+
+    const accepted = handleInteractionGreenReplyClick(
+      interactionState,
+      sessionState,
+      activeSnapshot,
+      "c6e5",
+    );
+
+    expect(accepted.sessionCommand).toEqual(
+      createCommitTwoPlyCommand(
+        { from: "f3", to: "e5" },
+        { from: "c6", to: "e5" },
+      ),
+    );
+
+    const rejected = handleInteractionGreenReplyClick(
+      interactionState,
+      sessionState,
+      {
+        ...activeSnapshot,
+        cacheKey: `${activeSnapshot.cacheKey}-stale`,
+      },
+      "c6e5",
+    );
+
+    expect(rejected.sessionCommand).toBeNull();
   });
 });

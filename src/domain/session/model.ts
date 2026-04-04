@@ -48,6 +48,27 @@ export function toUci(move: SessionMove): string {
   return `${move.from}${move.to}${move.promotion ?? ""}`;
 }
 
+export function parseUci(uci: string): SessionMove | null {
+  if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(uci)) {
+    return null;
+  }
+
+  const normalized = uci.toLowerCase();
+  const promotion = normalized[4];
+
+  return {
+    from: normalized.slice(0, 2) as SessionSquare,
+    to: normalized.slice(2, 4) as SessionSquare,
+    promotion:
+      promotion === "q" ||
+      promotion === "r" ||
+      promotion === "b" ||
+      promotion === "n"
+        ? promotion
+        : undefined,
+  };
+}
+
 export function parseFen(fen: string): SessionPosition {
   const [
     piecePlacement,

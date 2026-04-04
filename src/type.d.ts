@@ -332,6 +332,7 @@ type AnalysisSnapshot = Readonly<{
   requestId: string | null;
   mode: AnalysisMode | null;
   cacheKey: string | null;
+  pieceSquare: SessionSquare | null;
   result: AnalysisResult | null;
   loading: boolean;
   refreshing: boolean;
@@ -342,6 +343,7 @@ type AnalysisSnapshot = Readonly<{
 
 type AnalysisCoordinatorState = Readonly<{
   position: AnalysisSnapshot;
+  piece: AnalysisSnapshot;
 }>;
 
 type AnalysisScheduler = Readonly<{

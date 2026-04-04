@@ -3,12 +3,16 @@ import {
   createJumpToBreadcrumbCommand,
   createResetToRootCommand,
   createApplyMoveCommand,
+  createCommitTwoPlyCommand,
 } from "../session/commands";
 import { applySessionCommand } from "../session/mutation";
-import { createChessFromSession } from "../session/model";
+import { createChessFromSession, parseUci } from "../session/model";
 import {
+  selectSessionBoardOrientation,
   selectSessionBoardLockEligibility,
   selectSessionLegalMoves,
+  selectSessionPosition,
+  selectSessionSelectedSide,
 } from "../session/selectors";
 
 const PROMOTION_PIECES: readonly SessionPromotionPiece[] = ["q", "r", "b", "n"];
@@ -37,6 +41,37 @@ export function selectInteractionPieceFocusSquare(
   return (
     interactionState.hoveredPieceSquare ?? interactionState.selectedPieceSquare
   );
+}
+
+export function selectInteractionEligiblePieceFocusSquare(
+  interactionState: InteractionState,
+  sessionState: SessionState,
+): SessionSquare | null {
+  if (selectSessionBoardLockEligibility(sessionState)) {
+    return null;
+  }
+
+  const selectedSide = selectSessionSelectedSide(sessionState);
+  const position = selectSessionPosition(sessionState);
+
+  if (position.turn !== selectedSide) {
+    return null;
+  }
+
+  const focusSquare = selectInteractionPieceFocusSquare(interactionState);
+
+  if (!focusSquare) {
+    return null;
+  }
+
+  const chess = createChessFromSession(sessionState);
+  const piece = chess.get(focusSquare);
+
+  if (piece?.color !== selectedSide) {
+    return null;
+  }
+
+  return focusSquare;
 }
 
 export function handleInteractionPieceHover(
@@ -124,6 +159,17 @@ export function handleInteractionSquareClick(
 
     return {
       interactionState,
+      sessionCommand: null,
+    };
+  }
+
+  if (
+    interactionState.deviceMode === "phone" &&
+    selectedSquare === square &&
+    piece?.color === turn
+  ) {
+    return {
+      interactionState: clearInteractionState(interactionState),
       sessionCommand: null,
     };
   }
@@ -277,6 +323,48 @@ export function handleInteractionSideFlip(
   return {
     interactionState: clearInteractionState(interactionState),
     sessionCommand: createFlipSelectedSideCommand(),
+  };
+}
+
+export function handleInteractionGreenReplyClick(
+  interactionState: InteractionState,
+  sessionState: SessionState,
+  snapshot: AnalysisSnapshot,
+  replyUci: string,
+): InteractionTransition {
+  const selectedSide = selectSessionSelectedSide(sessionState);
+  const position = selectSessionPosition(sessionState);
+
+  if (
+    snapshot.family !== "position" ||
+    snapshot.mode !== "best-trappy" ||
+    snapshot.cacheKey !==
+      `${position.fen}|our:${selectedSide}|mode:best-trappy` ||
+    position.turn !== selectedSide ||
+    !snapshot.result?.bestTrappyMove
+  ) {
+    return {
+      interactionState,
+      sessionCommand: null,
+    };
+  }
+
+  const replyCandidate = snapshot.result.opponentReplies?.find(
+    (reply) => reply.uci === replyUci,
+  );
+  const firstMove = parseUci(snapshot.result.bestTrappyMove.uci);
+  const secondMove = replyCandidate ? parseUci(replyCandidate.uci) : null;
+
+  if (!replyCandidate || !firstMove || !secondMove) {
+    return {
+      interactionState,
+      sessionCommand: null,
+    };
+  }
+
+  return {
+    interactionState: clearInteractionState(interactionState),
+    sessionCommand: createCommitTwoPlyCommand(firstMove, secondMove),
   };
 }
 

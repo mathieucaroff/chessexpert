@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import { Chessboard } from "react-chessboard";
 import { createInitialSessionState } from "./domain/session/model";
 import {
+  selectActionableGreenReplyArrows,
   selectDefaultBoardArrows,
   selectEvaluationBarState,
+  selectPieceBoardArrows,
   useAnalysisCoordinator,
 } from "./domain/analysis/coordinator";
 import {
@@ -19,6 +21,7 @@ import {
   applyInteractionTransition,
   createInitialInteractionState,
   handleInteractionBreadcrumbClick,
+  handleInteractionGreenReplyClick,
   handleInteractionPieceClick,
   handleInteractionPieceDragStart,
   handleInteractionPieceDrop,
@@ -64,10 +67,18 @@ export function App() {
   const boardLocked = selectSessionBoardLockEligibility(session);
   const focusedSquare = selectInteractionPieceFocusSquare(interaction);
   const squareStyles = createSquareStyles(interaction);
-  const analysisState = useAnalysisCoordinator(session);
+  const analysisState = useAnalysisCoordinator(session, interaction);
   const positionSnapshot = analysisState.position;
+  const pieceSnapshot = analysisState.piece;
   const evaluation = selectEvaluationBarState(positionSnapshot);
-  const analysisArrows = selectDefaultBoardArrows(positionSnapshot, session);
+  const analysisArrows = [
+    ...selectDefaultBoardArrows(positionSnapshot, session),
+    ...selectPieceBoardArrows(pieceSnapshot),
+  ];
+  const greenReplyArrows = selectActionableGreenReplyArrows(
+    positionSnapshot,
+    session,
+  );
 
   function runInteractionTransition(transition: InteractionTransition): void {
     const applied = applyInteractionTransition(
@@ -96,11 +107,11 @@ export function App() {
     <main className="app-shell">
       <section className="hero-card">
         <p className="eyebrow">Chess Expert</p>
-        <h1>Interaction foundation</h1>
+        <h1>Piece-scoped analysis</h1>
         <p className="lede">
-          The board, breadcrumbs, side selector, and promotion flow now drive
-          the phase-1 session domain through an explicit interaction controller,
-          without any engine integration.
+          Default board analysis now coexists with piece-scoped grey arrows and
+          guarded green-reply commits, so hover or phone selection can inspect a
+          piece without bypassing canonical two-ply validation.
         </p>
       </section>
 
@@ -140,6 +151,17 @@ export function App() {
                   : positionSnapshot.error
                     ? positionSnapshot.error
                     : (positionSnapshot.mode ?? "idle")}
+            </p>
+            <p className="analysis-status secondary">
+              {pieceSnapshot.loading
+                ? `Inspecting ${pieceSnapshot.pieceSquare ?? "piece"}...`
+                : pieceSnapshot.refreshing
+                  ? `Refreshing ${pieceSnapshot.pieceSquare ?? "piece"}...`
+                  : pieceSnapshot.error
+                    ? pieceSnapshot.error
+                    : pieceSnapshot.pieceSquare
+                      ? `Focus: ${pieceSnapshot.pieceSquare}`
+                      : "No focused piece analysis"}
             </p>
           </div>
 
@@ -231,6 +253,23 @@ export function App() {
               }}
             />
 
+            {greenReplyArrows.length > 0 ? (
+              <ActionableReplyOverlay
+                arrows={greenReplyArrows}
+                boardOrientation={boardOrientation}
+                onArrowClick={(replyUci) =>
+                  runInteractionTransition(
+                    handleInteractionGreenReplyClick(
+                      interaction,
+                      session,
+                      positionSnapshot,
+                      replyUci,
+                    ),
+                  )
+                }
+              />
+            ) : null}
+
             {interaction.pendingPromotion ? (
               <div className="promotion-menu">
                 {interaction.pendingPromotion.availablePromotions.map(
@@ -320,6 +359,14 @@ export function App() {
             <div>
               <dt>Analysis mode</dt>
               <dd>{positionSnapshot.mode ?? "idle"}</dd>
+            </div>
+            <div>
+              <dt>Piece analysis</dt>
+              <dd>
+                {pieceSnapshot.pieceSquare
+                  ? `${pieceSnapshot.pieceSquare} (${pieceSnapshot.complete ? "complete" : pieceSnapshot.loading ? "loading" : "idle"})`
+                  : "none"}
+              </dd>
             </div>
             <div>
               <dt>Terminal</dt>
@@ -454,4 +501,100 @@ function computeEvaluationFill(numericScore: number | null): number {
   const clamped = Math.max(-4000, Math.min(4000, numericScore));
 
   return ((clamped + 4000) / 8000) * 100;
+}
+
+function ActionableReplyOverlay({
+  arrows,
+  boardOrientation,
+  onArrowClick,
+}: Readonly<{
+  arrows: readonly Readonly<{
+    uci: string;
+    startSquare: string;
+    endSquare: string;
+    color: string;
+  }>[];
+  boardOrientation: "white" | "black";
+  onArrowClick: (replyUci: string) => void;
+}>): React.JSX.Element {
+  const markerId = `reply-arrowhead-${boardOrientation}`;
+
+  return (
+    <svg
+      className="reply-overlay"
+      viewBox="0 0 100 100"
+      preserveAspectRatio="none"
+      aria-label="Green reply actions"
+    >
+      <defs>
+        <marker
+          id={markerId}
+          markerWidth="5"
+          markerHeight="5"
+          refX="4"
+          refY="2.5"
+          orient="auto"
+        >
+          <path d="M0,0 L5,2.5 L0,5 z" fill="rgba(114, 221, 135, 0.92)" />
+        </marker>
+      </defs>
+      {arrows.map((arrow) => {
+        const start = getSquareCenter(
+          arrow.startSquare as SessionSquare,
+          boardOrientation,
+        );
+        const end = getSquareCenter(
+          arrow.endSquare as SessionSquare,
+          boardOrientation,
+        );
+
+        return (
+          <g key={arrow.uci}>
+            <line
+              x1={start.x}
+              y1={start.y}
+              x2={end.x}
+              y2={end.y}
+              stroke="rgba(114, 221, 135, 0.16)"
+              strokeWidth="1.2"
+              markerEnd={`url(#${markerId})`}
+              pointerEvents="none"
+            />
+            <line
+              x1={start.x}
+              y1={start.y}
+              x2={end.x}
+              y2={end.y}
+              stroke="transparent"
+              strokeWidth="7"
+              style={{ cursor: "pointer", pointerEvents: "stroke" }}
+              onClick={() => onArrowClick(arrow.uci)}
+            />
+            <circle
+              cx={end.x}
+              cy={end.y}
+              r="1.5"
+              fill={arrow.color}
+              pointerEvents="none"
+            />
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function getSquareCenter(
+  square: SessionSquare,
+  boardOrientation: "white" | "black",
+): Readonly<{ x: number; y: number }> {
+  const fileIndex = square.charCodeAt(0) - 97;
+  const rankIndex = Number.parseInt(square[1], 10) - 1;
+  const boardX = boardOrientation === "white" ? fileIndex : 7 - fileIndex;
+  const boardY = boardOrientation === "white" ? 7 - rankIndex : rankIndex;
+
+  return {
+    x: (boardX + 0.5) * 12.5,
+    y: (boardY + 0.5) * 12.5,
+  };
 }

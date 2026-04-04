@@ -7,9 +7,16 @@ import {
   createJumpToBreadcrumbCommand,
 } from "../session/commands";
 import {
+  createInitialInteractionState,
+  handleInteractionPieceClick,
+  handleInteractionPieceHover,
+} from "../interaction/controller";
+import {
   AnalysisCoordinator,
+  selectActionableGreenReplyArrows,
   selectDefaultBoardArrows,
   selectEvaluationBarState,
+  selectPieceBoardArrows,
 } from "./coordinator";
 
 class FakeEngineService implements EngineService {
@@ -28,8 +35,6 @@ class FakeEngineService implements EngineService {
       reject: (error: unknown) => void;
     }
   >();
-
-  public readonly cache = new Map<string, AnalysisResult>();
 
   public analyze(
     request: AnalysisRequest,
@@ -64,10 +69,7 @@ class FakeEngineService implements EngineService {
   }
 
   public getCachedResult(request: AnalysisRequest): AnalysisResult | null {
-    return (
-      this.cache.get(`${request.fen}|${request.ourSide}|${request.mode}`) ??
-      null
-    );
+    return null;
   }
 
   public async dispose(): Promise<void> {}
@@ -81,16 +83,19 @@ class FakeEngineService implements EngineService {
   }
 }
 
+function createScheduler(): AnalysisScheduler {
+  return {
+    setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+    clearTimeout: (handle) =>
+      clearTimeout(handle as ReturnType<typeof setTimeout>),
+  };
+}
+
 describe("analysis coordinator", () => {
   it("debounces position-level analysis and only starts the latest valid request", async () => {
     vi.useFakeTimers();
     const engine = new FakeEngineService();
-    const scheduler: AnalysisScheduler = {
-      setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
-      clearTimeout: (handle) =>
-        clearTimeout(handle as ReturnType<typeof setTimeout>),
-    };
-    const coordinator = new AnalysisCoordinator(engine, scheduler);
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
     const session = createInitialSessionState();
     const moved = applySessionCommand(
       session,
@@ -114,11 +119,7 @@ describe("analysis coordinator", () => {
   it("publishes cache-first snapshots and then refreshes them with latest results", async () => {
     vi.useFakeTimers();
     const engine = new FakeEngineService();
-    const coordinator = new AnalysisCoordinator(engine, {
-      setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
-      clearTimeout: (handle) =>
-        clearTimeout(handle as ReturnType<typeof setTimeout>),
-    });
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
     const session = createInitialSessionState({ selectedSide: "b" });
     const states: AnalysisCoordinatorState[] = [];
     const unsubscribe = coordinator.subscribe((state) => states.push(state));
@@ -130,7 +131,7 @@ describe("analysis coordinator", () => {
     engine.emitResult(request.id, {
       requestId: request.id,
       mode: request.mode,
-      cacheKey: `${request.fen}|${request.ourSide}|${request.mode}`,
+      cacheKey: `${request.fen}|our:${request.ourSide}|mode:${request.mode}`,
       fromCache: true,
       complete: true,
       bestMove: {
@@ -159,7 +160,7 @@ describe("analysis coordinator", () => {
     const refreshed = {
       requestId: request.id,
       mode: request.mode,
-      cacheKey: `${request.fen}|${request.ourSide}|${request.mode}`,
+      cacheKey: `${request.fen}|our:${request.ourSide}|mode:${request.mode}`,
       fromCache: false,
       complete: true,
       bestMove: {
@@ -194,11 +195,7 @@ describe("analysis coordinator", () => {
   it("marks partial position-summary publications as refreshing until completion", async () => {
     vi.useFakeTimers();
     const engine = new FakeEngineService();
-    const coordinator = new AnalysisCoordinator(engine, {
-      setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
-      clearTimeout: (handle) =>
-        clearTimeout(handle as ReturnType<typeof setTimeout>),
-    });
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
     const session = createInitialSessionState({ selectedSide: "b" });
 
     coordinator.updateSession(session);
@@ -208,7 +205,7 @@ describe("analysis coordinator", () => {
     engine.emitResult(request.id, {
       requestId: request.id,
       mode: request.mode,
-      cacheKey: `${request.fen}|${request.ourSide}|${request.mode}`,
+      cacheKey: `${request.fen}|our:${request.ourSide}|mode:${request.mode}`,
       fromCache: false,
       complete: false,
       bestMove: {
@@ -237,7 +234,7 @@ describe("analysis coordinator", () => {
     engine.resolve(request.id, {
       requestId: request.id,
       mode: request.mode,
-      cacheKey: `${request.fen}|${request.ourSide}|${request.mode}`,
+      cacheKey: `${request.fen}|our:${request.ourSide}|mode:${request.mode}`,
       fromCache: false,
       complete: true,
       bestMove: {
@@ -269,11 +266,7 @@ describe("analysis coordinator", () => {
   it("restarts analysis correctly for side flip and breadcrumb jump and derives board arrows", async () => {
     vi.useFakeTimers();
     const engine = new FakeEngineService();
-    const coordinator = new AnalysisCoordinator(engine, {
-      setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
-      clearTimeout: (handle) =>
-        clearTimeout(handle as ReturnType<typeof setTimeout>),
-    });
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
     const session = createInitialSessionState();
     const afterE4 = applySessionCommand(
       session,
@@ -291,7 +284,7 @@ describe("analysis coordinator", () => {
     engine.resolve(firstRequest.id, {
       requestId: firstRequest.id,
       mode: "best-trappy",
-      cacheKey: `${firstRequest.fen}|${firstRequest.ourSide}|best-trappy`,
+      cacheKey: `${firstRequest.fen}|our:${firstRequest.ourSide}|mode:best-trappy`,
       fromCache: false,
       complete: true,
       bestTrappyMove: {
@@ -320,6 +313,12 @@ describe("analysis coordinator", () => {
       selectDefaultBoardArrows(coordinator.getState().position, afterE5),
     ).toHaveLength(2);
     expect(
+      selectActionableGreenReplyArrows(
+        coordinator.getState().position,
+        afterE5,
+      ),
+    ).toHaveLength(1);
+    expect(
       selectEvaluationBarState(coordinator.getState().position).label,
     ).toBe("+0.2");
 
@@ -340,6 +339,146 @@ describe("analysis coordinator", () => {
     await vi.advanceTimersByTimeAsync(100);
 
     expect(engine.requests.at(-1)?.fen).toBe(selectFen(jumped));
+    vi.useRealTimers();
+  });
+
+  it("debounces piece focus and cancels superseded focus requests", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
+    const session = createInitialSessionState();
+    const interaction = handleInteractionPieceHover(
+      createInitialInteractionState(),
+      session,
+      "e2",
+    );
+
+    coordinator.updateSession(session);
+    coordinator.updatePieceFocus(session, interaction);
+
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(
+      engine.requests.some((request) => request.mode === "piece-moves"),
+    ).toBe(true);
+
+    const otherFocus = handleInteractionPieceHover(interaction, session, "g1");
+    coordinator.updatePieceFocus(session, otherFocus);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const pieceRequests = engine.requests.filter(
+      (request) => request.mode === "piece-moves",
+    );
+    expect(pieceRequests).toHaveLength(2);
+    expect(pieceRequests.at(-1)?.pieceSquare).toBe("g1");
+    vi.useRealTimers();
+  });
+
+  it("publishes grey arrows only when the focused piece result covers every legal move", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
+    const session = createInitialSessionState();
+    const interaction = handleInteractionPieceHover(
+      createInitialInteractionState(),
+      session,
+      "e2",
+    );
+
+    coordinator.updateSession(session);
+    coordinator.updatePieceFocus(session, interaction);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const pieceRequest = engine.requests.find(
+      (request) => request.mode === "piece-moves",
+    )!;
+
+    engine.emitResult(pieceRequest.id, {
+      requestId: pieceRequest.id,
+      mode: "piece-moves",
+      cacheKey: `${pieceRequest.fen}|our:${pieceRequest.ourSide}|mode:piece-moves|piece:e2`,
+      fromCache: false,
+      complete: false,
+      pieceMoves: [
+        {
+          uci: "e2e3",
+          moveDelta: 0,
+          opponentSecondBestDelta: {
+            numeric: 18,
+            score: { kind: "cp", value: 18 },
+          },
+        },
+      ],
+    });
+
+    expect(selectPieceBoardArrows(coordinator.getState().piece)).toHaveLength(
+      0,
+    );
+
+    engine.resolve(pieceRequest.id, {
+      requestId: pieceRequest.id,
+      mode: "piece-moves",
+      cacheKey: `${pieceRequest.fen}|our:${pieceRequest.ourSide}|mode:piece-moves|piece:e2`,
+      fromCache: false,
+      complete: true,
+      pieceMoves: [
+        {
+          uci: "e2e3",
+          moveDelta: 0,
+          opponentSecondBestDelta: {
+            numeric: 18,
+            score: { kind: "cp", value: 18 },
+          },
+        },
+        {
+          uci: "e2e4",
+          moveDelta: 12,
+          opponentSecondBestDelta: {
+            numeric: 25,
+            score: { kind: "cp", value: 25 },
+          },
+        },
+      ],
+    });
+    await Promise.resolve();
+
+    expect(coordinator.getState().piece.complete).toBe(true);
+    expect(selectPieceBoardArrows(coordinator.getState().piece)).toHaveLength(
+      2,
+    );
+    vi.useRealTimers();
+  });
+
+  it("supports desktop hover and phone selection as piece-focus entry points", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
+    const session = createInitialSessionState();
+
+    const desktopFocus = handleInteractionPieceHover(
+      createInitialInteractionState("desktop"),
+      session,
+      "g1",
+    );
+    coordinator.updateSession(session);
+    coordinator.updatePieceFocus(session, desktopFocus);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const phoneSelection = handleInteractionPieceClick(
+      createInitialInteractionState("phone"),
+      session,
+      "e2",
+    );
+    coordinator.updatePieceFocus(session, phoneSelection.interactionState);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const pieceRequests = engine.requests.filter(
+      (request) => request.mode === "piece-moves",
+    );
+    expect(pieceRequests.map((request) => request.pieceSquare)).toEqual([
+      "g1",
+      "e2",
+    ]);
     vi.useRealTimers();
   });
 });
