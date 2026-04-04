@@ -1,7 +1,11 @@
 import { useEffect, useState } from "react";
 import { Chessboard } from "react-chessboard";
-import { applySessionCommand } from "./domain/session/mutation";
 import { createInitialSessionState } from "./domain/session/model";
+import {
+  selectDefaultBoardArrows,
+  selectEvaluationBarState,
+  useAnalysisCoordinator,
+} from "./domain/analysis/coordinator";
 import {
   selectSessionBoardLockEligibility,
   selectSessionBoardOrientation,
@@ -60,6 +64,10 @@ export function App() {
   const boardLocked = selectSessionBoardLockEligibility(session);
   const focusedSquare = selectInteractionPieceFocusSquare(interaction);
   const squareStyles = createSquareStyles(interaction);
+  const analysisState = useAnalysisCoordinator(session);
+  const positionSnapshot = analysisState.position;
+  const evaluation = selectEvaluationBarState(positionSnapshot);
+  const analysisArrows = selectDefaultBoardArrows(positionSnapshot, session);
 
   function runInteractionTransition(transition: InteractionTransition): void {
     const applied = applyInteractionTransition(
@@ -100,7 +108,7 @@ export function App() {
         <article className="panel board-panel">
           <div className="board-toolbar">
             <div>
-              <p className="eyebrow">Session</p>
+              <p className="eyebrow">Analysis</p>
               <h2>Board</h2>
             </div>
             <button
@@ -114,12 +122,38 @@ export function App() {
             </button>
           </div>
 
+          <div className="evaluation-panel">
+            <div className="evaluation-bar-shell" aria-label="Evaluation bar">
+              <div
+                className="evaluation-bar-fill"
+                style={{
+                  width: `${computeEvaluationFill(evaluation.numericScore)}%`,
+                }}
+              />
+              <span className="evaluation-label">{evaluation.label}</span>
+            </div>
+            <p className="analysis-status">
+              {positionSnapshot.loading
+                ? "Analyzing position..."
+                : positionSnapshot.refreshing
+                  ? "Refreshing cached analysis..."
+                  : positionSnapshot.error
+                    ? positionSnapshot.error
+                    : (positionSnapshot.mode ?? "idle")}
+            </p>
+          </div>
+
           <div className="board-frame">
             <Chessboard
               options={{
                 position: position.fen,
                 boardOrientation,
                 allowDrawingArrows: false,
+                arrows: analysisArrows.map((arrow) => ({
+                  startSquare: arrow.startSquare,
+                  endSquare: arrow.endSquare,
+                  color: arrow.color,
+                })),
                 showNotation: true,
                 squareStyles,
                 canDragPiece: ({ square }) => {
@@ -284,6 +318,10 @@ export function App() {
               <dd>{legalMoves.length}</dd>
             </div>
             <div>
+              <dt>Analysis mode</dt>
+              <dd>{positionSnapshot.mode ?? "idle"}</dd>
+            </div>
+            <div>
               <dt>Terminal</dt>
               <dd>
                 {terminalStatus.isTerminal
@@ -310,6 +348,18 @@ export function App() {
             <div>
               <dt>Device mode</dt>
               <dd>{interaction.deviceMode}</dd>
+            </div>
+            <div>
+              <dt>Snapshot</dt>
+              <dd>
+                {positionSnapshot.loading
+                  ? "loading"
+                  : positionSnapshot.refreshing
+                    ? "refreshing"
+                    : positionSnapshot.complete
+                      ? "complete"
+                      : "idle"}
+              </dd>
             </div>
           </dl>
 
@@ -394,4 +444,14 @@ function promotionLabel(piece: SessionPromotionPiece): string {
     case "n":
       return "Knight";
   }
+}
+
+function computeEvaluationFill(numericScore: number | null): number {
+  if (numericScore === null) {
+    return 50;
+  }
+
+  const clamped = Math.max(-4000, Math.min(4000, numericScore));
+
+  return ((clamped + 4000) / 8000) * 100;
 }

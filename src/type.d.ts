@@ -324,3 +324,27 @@ type EngineService = Readonly<{
   getCachedResult: (request: AnalysisRequest) => AnalysisResult | null;
   dispose: () => Promise<void>;
 }>;
+
+type AnalysisRequestFamily = "position" | "piece";
+
+type AnalysisSnapshot = Readonly<{
+  family: AnalysisRequestFamily;
+  requestId: string | null;
+  mode: AnalysisMode | null;
+  cacheKey: string | null;
+  result: AnalysisResult | null;
+  loading: boolean;
+  refreshing: boolean;
+  fromCache: boolean;
+  complete: boolean;
+  error: string | null;
+}>;
+
+type AnalysisCoordinatorState = Readonly<{
+  position: AnalysisSnapshot;
+}>;
+
+type AnalysisScheduler = Readonly<{
+  setTimeout: (callback: () => void, delayMs: number) => unknown;
+  clearTimeout: (handle: unknown) => void;
+}>;

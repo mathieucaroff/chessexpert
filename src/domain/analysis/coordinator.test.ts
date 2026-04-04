@@ -1,0 +1,349 @@
+import { describe, expect, it, vi } from "vitest";
+import { applySessionCommand } from "../session/mutation";
+import { createInitialSessionState } from "../session/model";
+import {
+  createApplyMoveCommand,
+  createFlipSelectedSideCommand,
+  createJumpToBreadcrumbCommand,
+} from "../session/commands";
+import {
+  AnalysisCoordinator,
+  selectDefaultBoardArrows,
+  selectEvaluationBarState,
+} from "./coordinator";
+
+class FakeEngineService implements EngineService {
+  public readonly requests: AnalysisRequest[] = [];
+
+  public readonly callbacks = new Map<
+    string,
+    (result: AnalysisResult) => void
+  >();
+
+  public readonly executions = new Map<
+    string,
+    {
+      cancelled: boolean;
+      resolve: (result: AnalysisResult | null) => void;
+      reject: (error: unknown) => void;
+    }
+  >();
+
+  public readonly cache = new Map<string, AnalysisResult>();
+
+  public analyze(
+    request: AnalysisRequest,
+    onResult?: (result: AnalysisResult) => void,
+  ): EngineAnalysisExecution {
+    this.requests.push(request);
+    if (onResult) {
+      this.callbacks.set(request.id, onResult);
+    }
+
+    let resolve!: (result: AnalysisResult | null) => void;
+    let reject!: (error: unknown) => void;
+    const completed = new Promise<AnalysisResult | null>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+
+    this.executions.set(request.id, { cancelled: false, resolve, reject });
+
+    return {
+      completed,
+      cancel: async () => {
+        const execution = this.executions.get(request.id);
+        if (!execution) {
+          return;
+        }
+
+        execution.cancelled = true;
+        execution.resolve(null);
+      },
+    };
+  }
+
+  public getCachedResult(request: AnalysisRequest): AnalysisResult | null {
+    return (
+      this.cache.get(`${request.fen}|${request.ourSide}|${request.mode}`) ??
+      null
+    );
+  }
+
+  public async dispose(): Promise<void> {}
+
+  public emitResult(requestId: string, result: AnalysisResult): void {
+    this.callbacks.get(requestId)?.(result);
+  }
+
+  public resolve(requestId: string, result: AnalysisResult | null): void {
+    this.executions.get(requestId)?.resolve(result);
+  }
+}
+
+describe("analysis coordinator", () => {
+  it("debounces position-level analysis and only starts the latest valid request", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const scheduler: AnalysisScheduler = {
+      setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+      clearTimeout: (handle) =>
+        clearTimeout(handle as ReturnType<typeof setTimeout>),
+    };
+    const coordinator = new AnalysisCoordinator(engine, scheduler);
+    const session = createInitialSessionState();
+    const moved = applySessionCommand(
+      session,
+      createApplyMoveCommand({ from: "e2", to: "e4" }),
+    );
+
+    coordinator.updateSession(session);
+    coordinator.updateSession(moved);
+
+    expect(engine.requests).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(99);
+    expect(engine.requests).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(engine.requests).toHaveLength(1);
+    expect(engine.requests[0]?.fen).toBe(selectFen(moved));
+    vi.useRealTimers();
+  });
+
+  it("publishes cache-first snapshots and then refreshes them with latest results", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const coordinator = new AnalysisCoordinator(engine, {
+      setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+      clearTimeout: (handle) =>
+        clearTimeout(handle as ReturnType<typeof setTimeout>),
+    });
+    const session = createInitialSessionState({ selectedSide: "b" });
+    const states: AnalysisCoordinatorState[] = [];
+    const unsubscribe = coordinator.subscribe((state) => states.push(state));
+
+    coordinator.updateSession(session);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const request = engine.requests[0]!;
+    engine.emitResult(request.id, {
+      requestId: request.id,
+      mode: request.mode,
+      cacheKey: `${request.fen}|${request.ourSide}|${request.mode}`,
+      fromCache: true,
+      complete: true,
+      bestMove: {
+        uci: "e7e5",
+        score: { kind: "cp", value: 35 },
+        numericScore: 35,
+        absoluteDelta: 0,
+        moveDelta: 0,
+        pv: ["e7e5"],
+      },
+      candidates: [
+        {
+          uci: "e7e5",
+          score: { kind: "cp", value: 35 },
+          numericScore: 35,
+          absoluteDelta: 0,
+          moveDelta: 0,
+          pv: ["e7e5"],
+        },
+      ],
+    });
+
+    expect(states.at(-1)?.position.fromCache).toBe(true);
+    expect(states.at(-1)?.position.refreshing).toBe(true);
+
+    const refreshed = {
+      requestId: request.id,
+      mode: request.mode,
+      cacheKey: `${request.fen}|${request.ourSide}|${request.mode}`,
+      fromCache: false,
+      complete: true,
+      bestMove: {
+        uci: "e7e5",
+        score: { kind: "cp", value: 42 },
+        numericScore: 42,
+        absoluteDelta: 0,
+        moveDelta: 0,
+        pv: ["e7e5"],
+      },
+      candidates: [
+        {
+          uci: "e7e5",
+          score: { kind: "cp", value: 42 },
+          numericScore: 42,
+          absoluteDelta: 0,
+          moveDelta: 0,
+          pv: ["e7e5"],
+        },
+      ],
+    } satisfies AnalysisResult;
+
+    engine.resolve(request.id, refreshed);
+    await Promise.resolve();
+
+    expect(states.at(-1)?.position.fromCache).toBe(false);
+    expect(states.at(-1)?.position.refreshing).toBe(false);
+    unsubscribe();
+    vi.useRealTimers();
+  });
+
+  it("marks partial position-summary publications as refreshing until completion", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const coordinator = new AnalysisCoordinator(engine, {
+      setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+      clearTimeout: (handle) =>
+        clearTimeout(handle as ReturnType<typeof setTimeout>),
+    });
+    const session = createInitialSessionState({ selectedSide: "b" });
+
+    coordinator.updateSession(session);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const request = engine.requests[0]!;
+    engine.emitResult(request.id, {
+      requestId: request.id,
+      mode: request.mode,
+      cacheKey: `${request.fen}|${request.ourSide}|${request.mode}`,
+      fromCache: false,
+      complete: false,
+      bestMove: {
+        uci: "e7e5",
+        score: { kind: "cp", value: 18 },
+        numericScore: 18,
+        absoluteDelta: 0,
+        moveDelta: 0,
+        pv: ["e7e5"],
+      },
+      candidates: [
+        {
+          uci: "e7e5",
+          score: { kind: "cp", value: 18 },
+          numericScore: 18,
+          absoluteDelta: 0,
+          moveDelta: 0,
+          pv: ["e7e5"],
+        },
+      ],
+    });
+
+    expect(coordinator.getState().position.complete).toBe(false);
+    expect(coordinator.getState().position.refreshing).toBe(true);
+
+    engine.resolve(request.id, {
+      requestId: request.id,
+      mode: request.mode,
+      cacheKey: `${request.fen}|${request.ourSide}|${request.mode}`,
+      fromCache: false,
+      complete: true,
+      bestMove: {
+        uci: "e7e5",
+        score: { kind: "cp", value: 28 },
+        numericScore: 28,
+        absoluteDelta: 0,
+        moveDelta: 0,
+        pv: ["e7e5"],
+      },
+      candidates: [
+        {
+          uci: "e7e5",
+          score: { kind: "cp", value: 28 },
+          numericScore: 28,
+          absoluteDelta: 0,
+          moveDelta: 0,
+          pv: ["e7e5"],
+        },
+      ],
+    });
+    await Promise.resolve();
+
+    expect(coordinator.getState().position.complete).toBe(true);
+    expect(coordinator.getState().position.refreshing).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it("restarts analysis correctly for side flip and breadcrumb jump and derives board arrows", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const coordinator = new AnalysisCoordinator(engine, {
+      setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+      clearTimeout: (handle) =>
+        clearTimeout(handle as ReturnType<typeof setTimeout>),
+    });
+    const session = createInitialSessionState();
+    const afterE4 = applySessionCommand(
+      session,
+      createApplyMoveCommand({ from: "e2", to: "e4" }),
+    );
+    const afterE5 = applySessionCommand(
+      afterE4,
+      createApplyMoveCommand({ from: "e7", to: "e5" }),
+    );
+
+    coordinator.updateSession(afterE5);
+    await vi.advanceTimersByTimeAsync(100);
+    const firstRequest = engine.requests[0]!;
+
+    engine.resolve(firstRequest.id, {
+      requestId: firstRequest.id,
+      mode: "best-trappy",
+      cacheKey: `${firstRequest.fen}|${firstRequest.ourSide}|best-trappy`,
+      fromCache: false,
+      complete: true,
+      bestTrappyMove: {
+        uci: "g1f3",
+        san: "Nf3",
+        score: { kind: "cp", value: 20 },
+        numericScore: 20,
+        absoluteDelta: 0,
+        moveDelta: 0,
+        pv: ["g1f3"],
+      },
+      opponentReplies: [
+        {
+          uci: "b8c6",
+          score: { kind: "cp", value: 5 },
+          numericScore: 5,
+          absoluteDelta: 0,
+          replyDelta: 0,
+          pv: ["b8c6"],
+        },
+      ],
+    });
+    await Promise.resolve();
+
+    expect(
+      selectDefaultBoardArrows(coordinator.getState().position, afterE5),
+    ).toHaveLength(2);
+    expect(
+      selectEvaluationBarState(coordinator.getState().position).label,
+    ).toBe("+0.2");
+
+    const flipped = applySessionCommand(
+      afterE5,
+      createFlipSelectedSideCommand(),
+    );
+    coordinator.updateSession(flipped);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(engine.requests.at(-1)?.mode).toBe("position-summary");
+
+    const jumped = applySessionCommand(
+      afterE5,
+      createJumpToBreadcrumbCommand(1),
+    );
+    coordinator.updateSession(jumped);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(engine.requests.at(-1)?.fen).toBe(selectFen(jumped));
+    vi.useRealTimers();
+  });
+});
+
+function selectFen(sessionState: SessionState): string {
+  return sessionState.history.at(-1)?.fen ?? sessionState.initialFen;
+}

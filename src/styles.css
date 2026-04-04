@@ -122,6 +122,44 @@ h2 {
   position: relative;
 }
 
+.evaluation-panel {
+  margin-bottom: 18px;
+}
+
+.evaluation-bar-shell {
+  position: relative;
+  overflow: hidden;
+  height: 26px;
+  border: 1px solid rgba(222, 198, 156, 0.28);
+  border-radius: 999px;
+  background: rgba(246, 239, 226, 0.08);
+}
+
+.evaluation-bar-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: linear-gradient(
+    90deg,
+    rgba(114, 221, 135, 0.95),
+    rgba(212, 186, 139, 0.92)
+  );
+}
+
+.evaluation-label {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  height: 100%;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.analysis-status {
+  margin: 10px 0 0;
+  color: rgba(246, 239, 226, 0.72);
+}
+
 .breadcrumbs {
   display: flex;
   flex-wrap: wrap;
