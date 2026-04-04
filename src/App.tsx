@@ -1,11 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Chessboard } from "react-chessboard";
 import { createInitialSessionState } from "./domain/session/model";
 import {
+  buildSessionHistoryHash,
+  replaySessionHistoryHash,
+} from "./domain/session/hash";
+import {
   selectActionableGreenReplyArrows,
-  selectDefaultBoardArrows,
+  selectBoardAnalysisArrows,
   selectEvaluationBarState,
-  selectPieceBoardArrows,
+  selectPieceStatusText,
+  selectPositionStatusText,
+  selectSnapshotStatusLabel,
   useAnalysisCoordinator,
 } from "./domain/analysis/coordinator";
 import {
@@ -40,6 +46,12 @@ export function App() {
   const [interaction, setInteraction] = useState(() =>
     createInitialInteractionState(),
   );
+  const sessionRef = useRef(session);
+  const hashSyncReadyRef = useRef(false);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) {
@@ -57,10 +69,58 @@ export function App() {
     );
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+
+    function applyHashToSession(): void {
+      const nextSessionState = replaySessionHistoryHash(
+        window.location.hash,
+        sessionRef.current,
+      );
+      const currentHash = buildSessionHistoryHash(sessionRef.current.history);
+      const nextHash = buildSessionHistoryHash(nextSessionState.history);
+
+      if (currentHash === nextHash) {
+        return;
+      }
+
+      sessionRef.current = nextSessionState;
+      setSession(nextSessionState);
+      setInteraction((previous) =>
+        createInitialInteractionState(previous.deviceMode),
+      );
+    }
+
+    applyHashToSession();
+    hashSyncReadyRef.current = true;
+    window.addEventListener("hashchange", applyHashToSession);
+
+    return () => {
+      window.removeEventListener("hashchange", applyHashToSession);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !hashSyncReadyRef.current) {
+      return;
+    }
+
+    const nextHash = buildSessionHistoryHash(session.history);
+
+    if (window.location.hash === nextHash) {
+      return;
+    }
+
+    window.location.hash = nextHash.slice(1);
+  }, [session.history]);
+
   const position = selectSessionPosition(session);
   const legalMoves = selectSessionLegalMoves(session);
   const terminalStatus = selectSessionTerminalStatus(session);
   const breadcrumbs = selectSessionBreadcrumbs(session);
+  const groupedBreadcrumbs = groupBreadcrumbs(breadcrumbs);
   const selectedSide = selectSessionSelectedSide(session);
   const boardOrientation =
     selectSessionBoardOrientation(session) === "w" ? "white" : "black";
@@ -71,14 +131,13 @@ export function App() {
   const positionSnapshot = analysisState.position;
   const pieceSnapshot = analysisState.piece;
   const evaluation = selectEvaluationBarState(positionSnapshot);
-  const analysisArrows = [
-    ...selectDefaultBoardArrows(positionSnapshot, session),
-    ...selectPieceBoardArrows(pieceSnapshot),
-  ];
+  const analysisArrows = selectBoardAnalysisArrows(analysisState, session);
   const greenReplyArrows = selectActionableGreenReplyArrows(
     positionSnapshot,
     session,
   );
+  const positionStatusText = selectPositionStatusText(positionSnapshot);
+  const pieceStatusText = selectPieceStatusText(pieceSnapshot);
 
   function runInteractionTransition(transition: InteractionTransition): void {
     const applied = applyInteractionTransition(
@@ -100,6 +159,17 @@ export function App() {
   function handlePieceActivation(square: SessionSquare): void {
     runInteractionTransition(
       handleInteractionPieceClick(interaction, session, square),
+    );
+  }
+
+  function handleBreadcrumbNavigation(ply: number): void {
+    if (ply === 0) {
+      runInteractionTransition(handleInteractionReset(interaction));
+      return;
+    }
+
+    runInteractionTransition(
+      handleInteractionBreadcrumbClick(interaction, ply),
     );
   }
 
@@ -133,203 +203,262 @@ export function App() {
             </button>
           </div>
 
-          <div className="evaluation-panel">
-            <div className="evaluation-bar-shell" aria-label="Evaluation bar">
-              <div
-                className="evaluation-bar-fill"
-                style={{
-                  width: `${computeEvaluationFill(evaluation.numericScore)}%`,
-                }}
-              />
-              <span className="evaluation-label">{evaluation.label}</span>
-            </div>
-            <p className="analysis-status">
-              {positionSnapshot.loading
-                ? "Analyzing position..."
-                : positionSnapshot.refreshing
-                  ? "Refreshing cached analysis..."
-                  : positionSnapshot.error
-                    ? positionSnapshot.error
-                    : (positionSnapshot.mode ?? "idle")}
-            </p>
-            <p className="analysis-status secondary">
-              {pieceSnapshot.loading
-                ? `Inspecting ${pieceSnapshot.pieceSquare ?? "piece"}...`
-                : pieceSnapshot.refreshing
-                  ? `Refreshing ${pieceSnapshot.pieceSquare ?? "piece"}...`
-                  : pieceSnapshot.error
-                    ? pieceSnapshot.error
-                    : pieceSnapshot.pieceSquare
-                      ? `Focus: ${pieceSnapshot.pieceSquare}`
-                      : "No focused piece analysis"}
-            </p>
+          <div className="breadcrumbs" aria-label="Move breadcrumbs">
+            <button
+              className={
+                groupedBreadcrumbs.root.isCurrent
+                  ? "breadcrumb breadcrumb-root current"
+                  : "breadcrumb breadcrumb-root"
+              }
+              type="button"
+              onClick={() => handleBreadcrumbNavigation(0)}
+            >
+              {groupedBreadcrumbs.root.label}
+            </button>
+
+            {groupedBreadcrumbs.pairs.map((pair) => (
+              <div key={pair.moveNumber} className="breadcrumb-pair">
+                <span className="breadcrumb-pair-label">
+                  {pair.moveNumber}.
+                </span>
+                <button
+                  className={
+                    pair.white.isCurrent ? "breadcrumb current" : "breadcrumb"
+                  }
+                  type="button"
+                  onClick={() => handleBreadcrumbNavigation(pair.white.ply)}
+                >
+                  {pair.white.label}
+                </button>
+                {pair.black
+                  ? (() => {
+                      const blackBreadcrumb = pair.black;
+
+                      return (
+                        <button
+                          className={
+                            blackBreadcrumb.isCurrent
+                              ? "breadcrumb current"
+                              : "breadcrumb"
+                          }
+                          type="button"
+                          onClick={() =>
+                            handleBreadcrumbNavigation(blackBreadcrumb.ply)
+                          }
+                        >
+                          {blackBreadcrumb.label}
+                        </button>
+                      );
+                    })()
+                  : null}
+              </div>
+            ))}
           </div>
 
-          <div className="board-frame">
-            <Chessboard
-              options={{
-                position: position.fen,
-                boardOrientation,
-                allowDrawingArrows: false,
-                arrows: analysisArrows.map((arrow) => ({
-                  startSquare: arrow.startSquare,
-                  endSquare: arrow.endSquare,
-                  color: arrow.color,
-                })),
-                showNotation: true,
-                squareStyles,
-                canDragPiece: ({ square }) => {
-                  if (!square || boardLocked) {
-                    return false;
+          <div className="board-analysis-layout">
+            <div className="evaluation-panel">
+              <div className="evaluation-bar-shell" aria-label="Evaluation bar">
+                <div className="evaluation-bar-track evaluation-bar-track-black" />
+                <div
+                  className="evaluation-bar-fill evaluation-bar-fill-white"
+                  style={
+                    boardOrientation === "white"
+                      ? {
+                          height: `${computeEvaluationFill(evaluation.numericScore)}%`,
+                          inset: "auto 0 0 0",
+                        }
+                      : {
+                          height: `${computeEvaluationFill(evaluation.numericScore)}%`,
+                          inset: "0 0 auto 0",
+                        }
                   }
+                />
+                <span className="evaluation-side-label evaluation-side-label-top">
+                  <span
+                    className={
+                      boardOrientation === "white"
+                        ? "evaluation-side-label-text evaluation-side-label-text-white"
+                        : "evaluation-side-label-text evaluation-side-label-text-black"
+                    }
+                  >
+                    {boardOrientation === "white" ? "Black" : "White"}
+                  </span>
+                </span>
+                <span className="evaluation-label">{evaluation.label}</span>
+                <span className="evaluation-side-label evaluation-side-label-bottom">
+                  <span
+                    className={
+                      boardOrientation === "white"
+                        ? "evaluation-side-label-text evaluation-side-label-text-black"
+                        : "evaluation-side-label-text evaluation-side-label-text-white"
+                    }
+                  >
+                    {boardOrientation === "white" ? "White" : "Black"}
+                  </span>
+                </span>
+              </div>
+            </div>
 
-                  return legalMoves.some((move) => move.from === square);
-                },
-                onPieceClick: ({ square }) => {
-                  if (square) {
-                    handlePieceActivation(square as SessionSquare);
-                  }
-                },
-                onSquareClick: ({ square }) => {
-                  if (square) {
-                    handleSquareActivation(square as SessionSquare);
-                  }
-                },
-                onMouseOverSquare: ({ piece, square }) => {
-                  if (piece && square) {
-                    setInteraction((previous) =>
-                      handleInteractionPieceHover(
-                        previous,
-                        session,
-                        square as SessionSquare,
-                      ),
-                    );
-                  }
-                },
-                onMouseOutSquare: ({ square }) => {
-                  if (square) {
-                    setInteraction((previous) =>
-                      handleInteractionPieceUnhover(
-                        previous,
-                        square as SessionSquare,
-                      ),
-                    );
-                  }
-                },
-                onPieceDrag: ({ square }) => {
-                  if (square) {
-                    setInteraction((previous) =>
-                      handleInteractionPieceDragStart(
-                        previous,
-                        session,
-                        square as SessionSquare,
-                      ),
-                    );
-                  }
-                },
-                onPieceDrop: ({ sourceSquare, targetSquare }) => {
-                  if (!sourceSquare) {
-                    return false;
-                  }
+            <div className="board-frame">
+              <Chessboard
+                options={{
+                  position: position.fen,
+                  boardOrientation,
+                  boardStyle: {
+                    gap: 0,
+                    rowGap: 0,
+                    columnGap: 0,
+                    gridAutoRows: "1fr",
+                    alignContent: "stretch",
+                  },
+                  alphaNotationStyle: {
+                    bottom: 4,
+                    right: 4,
+                  },
+                  numericNotationStyle: {
+                    top: 4,
+                    left: 2,
+                  },
+                  allowDrawingArrows: false,
+                  arrows: analysisArrows.map((arrow) => ({
+                    startSquare: arrow.startSquare,
+                    endSquare: arrow.endSquare,
+                    color: arrow.color,
+                  })),
+                  showNotation: true,
+                  squareStyles,
+                  canDragPiece: ({ square }) => {
+                    if (!square || boardLocked) {
+                      return false;
+                    }
 
-                  const dropResult = handleInteractionPieceDrop(
-                    interaction,
-                    session,
-                    sourceSquare as SessionSquare,
-                    targetSquare as SessionSquare | null,
-                  );
+                    return legalMoves.some((move) => move.from === square);
+                  },
+                  onPieceClick: ({ square }) => {
+                    if (square) {
+                      handlePieceActivation(square as SessionSquare);
+                    }
+                  },
+                  onSquareClick: ({ square }) => {
+                    if (square) {
+                      handleSquareActivation(square as SessionSquare);
+                    }
+                  },
+                  onMouseOverSquare: ({ piece, square }) => {
+                    if (piece && square) {
+                      setInteraction((previous) =>
+                        handleInteractionPieceHover(
+                          previous,
+                          session,
+                          square as SessionSquare,
+                        ),
+                      );
+                    }
+                  },
+                  onMouseOutSquare: ({ square }) => {
+                    if (square) {
+                      setInteraction((previous) =>
+                        handleInteractionPieceUnhover(
+                          previous,
+                          square as SessionSquare,
+                        ),
+                      );
+                    }
+                  },
+                  onPieceDrag: ({ square }) => {
+                    if (square) {
+                      setInteraction((previous) =>
+                        handleInteractionPieceDragStart(
+                          previous,
+                          session,
+                          square as SessionSquare,
+                        ),
+                      );
+                    }
+                  },
+                  onPieceDrop: ({ sourceSquare, targetSquare }) => {
+                    if (!sourceSquare) {
+                      return false;
+                    }
 
-                  const applied = applyInteractionTransition(
-                    session,
-                    interaction,
-                    dropResult,
-                  );
-
-                  setSession(applied.sessionState);
-                  setInteraction(applied.interactionState);
-
-                  return dropResult.accepted;
-                },
-              }}
-            />
-
-            {greenReplyArrows.length > 0 ? (
-              <ActionableReplyOverlay
-                arrows={greenReplyArrows}
-                boardOrientation={boardOrientation}
-                onArrowClick={(replyUci) =>
-                  runInteractionTransition(
-                    handleInteractionGreenReplyClick(
+                    const dropResult = handleInteractionPieceDrop(
                       interaction,
                       session,
-                      positionSnapshot,
-                      replyUci,
-                    ),
-                  )
-                }
-              />
-            ) : null}
+                      sourceSquare as SessionSquare,
+                      targetSquare as SessionSquare | null,
+                    );
 
-            {interaction.pendingPromotion ? (
-              <div className="promotion-menu">
-                {interaction.pendingPromotion.availablePromotions.map(
-                  (promotion) => (
-                    <button
-                      key={promotion}
-                      className="promotion-choice"
-                      type="button"
-                      onClick={() =>
-                        runInteractionTransition(
-                          handleInteractionPromotionConfirm(
-                            interaction,
-                            promotion,
-                          ),
-                        )
-                      }
-                    >
-                      {promotionLabel(promotion)}
-                    </button>
-                  ),
-                )}
-                <button
-                  className="promotion-cancel"
-                  type="button"
-                  onClick={() =>
-                    setInteraction(
-                      handleInteractionPromotionCancel(interaction),
+                    const applied = applyInteractionTransition(
+                      session,
+                      interaction,
+                      dropResult,
+                    );
+
+                    setSession(applied.sessionState);
+                    setInteraction(applied.interactionState);
+
+                    return dropResult.accepted;
+                  },
+                }}
+              />
+
+              {greenReplyArrows.length > 0 ? (
+                <ActionableReplyOverlay
+                  arrows={greenReplyArrows}
+                  boardOrientation={boardOrientation}
+                  onArrowClick={(replyUci) =>
+                    runInteractionTransition(
+                      handleInteractionGreenReplyClick(
+                        interaction,
+                        session,
+                        positionSnapshot,
+                        replyUci,
+                      ),
                     )
                   }
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : null}
+                />
+              ) : null}
+
+              {interaction.pendingPromotion ? (
+                <div className="promotion-menu">
+                  {interaction.pendingPromotion.availablePromotions.map(
+                    (promotion) => (
+                      <button
+                        key={promotion}
+                        className="promotion-choice"
+                        type="button"
+                        onClick={() =>
+                          runInteractionTransition(
+                            handleInteractionPromotionConfirm(
+                              interaction,
+                              promotion,
+                            ),
+                          )
+                        }
+                      >
+                        {promotionLabel(promotion)}
+                      </button>
+                    ),
+                  )}
+                  <button
+                    className="promotion-cancel"
+                    type="button"
+                    onClick={() =>
+                      setInteraction(
+                        handleInteractionPromotionCancel(interaction),
+                      )
+                    }
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
 
-          <div className="breadcrumbs">
-            {breadcrumbs.map((breadcrumb) => (
-              <button
-                key={breadcrumb.ply}
-                className={
-                  breadcrumb.isCurrent ? "breadcrumb current" : "breadcrumb"
-                }
-                type="button"
-                onClick={() =>
-                  breadcrumb.ply === 0
-                    ? runInteractionTransition(
-                        handleInteractionReset(interaction),
-                      )
-                    : runInteractionTransition(
-                        handleInteractionBreadcrumbClick(
-                          interaction,
-                          breadcrumb.ply,
-                        ),
-                      )
-                }
-              >
-                {breadcrumb.label}
-              </button>
-            ))}
+          <div className="analysis-status-panel">
+            <p className="analysis-status">{positionStatusText}</p>
+            <p className="analysis-status secondary">{pieceStatusText}</p>
           </div>
         </article>
 
@@ -398,15 +527,11 @@ export function App() {
             </div>
             <div>
               <dt>Snapshot</dt>
-              <dd>
-                {positionSnapshot.loading
-                  ? "loading"
-                  : positionSnapshot.refreshing
-                    ? "refreshing"
-                    : positionSnapshot.complete
-                      ? "complete"
-                      : "idle"}
-              </dd>
+              <dd>{selectSnapshotStatusLabel(positionSnapshot, "idle")}</dd>
+            </div>
+            <div>
+              <dt>Piece snapshot</dt>
+              <dd>{selectSnapshotStatusLabel(pieceSnapshot, "idle")}</dd>
             </div>
           </dl>
 
@@ -501,6 +626,46 @@ function computeEvaluationFill(numericScore: number | null): number {
   const clamped = Math.max(-4000, Math.min(4000, numericScore));
 
   return ((clamped + 4000) / 8000) * 100;
+}
+
+function groupBreadcrumbs(breadcrumbs: readonly SessionBreadcrumb[]): Readonly<{
+  root: SessionBreadcrumb;
+  pairs: readonly Readonly<{
+    moveNumber: number;
+    white: SessionBreadcrumb;
+    black: SessionBreadcrumb | null;
+  }>[];
+}> {
+  const [root, ...moves] = breadcrumbs;
+
+  if (!root) {
+    throw new Error("Breadcrumb list must include a root entry.");
+  }
+
+  const pairs: Array<{
+    moveNumber: number;
+    white: SessionBreadcrumb;
+    black: SessionBreadcrumb | null;
+  }> = [];
+
+  for (let index = 0; index < moves.length; index += 2) {
+    const white = moves[index];
+
+    if (!white) {
+      break;
+    }
+
+    pairs.push({
+      moveNumber: Math.floor(white.ply / 2) + 1,
+      white,
+      black: moves[index + 1] ?? null,
+    });
+  }
+
+  return {
+    root,
+    pairs,
+  };
 }
 
 function ActionableReplyOverlay({

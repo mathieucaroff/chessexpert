@@ -14,13 +14,18 @@ import {
 import {
   AnalysisCoordinator,
   selectActionableGreenReplyArrows,
+  selectBoardAnalysisArrows,
   selectDefaultBoardArrows,
   selectEvaluationBarState,
   selectPieceBoardArrows,
+  selectPieceStatusText,
+  selectPositionStatusText,
 } from "./coordinator";
 
 class FakeEngineService implements EngineService {
   public readonly requests: AnalysisRequest[] = [];
+
+  public readonly cache = new Map<string, AnalysisResult>();
 
   public readonly callbacks = new Map<
     string,
@@ -69,7 +74,8 @@ class FakeEngineService implements EngineService {
   }
 
   public getCachedResult(request: AnalysisRequest): AnalysisResult | null {
-    return null;
+    const key = `${request.fen}|our:${request.ourSide}|mode:${request.mode}${request.pieceSquare ? `|piece:${request.pieceSquare}` : ""}`;
+    return this.cache.get(key) ?? null;
   }
 
   public async dispose(): Promise<void> {}
@@ -124,10 +130,42 @@ describe("analysis coordinator", () => {
     const states: AnalysisCoordinatorState[] = [];
     const unsubscribe = coordinator.subscribe((state) => states.push(state));
 
+    engine.cache.set(
+      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1|our:b|mode:position-summary",
+      {
+        requestId: "cached-position",
+        mode: "position-summary",
+        cacheKey:
+          "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1|our:b|mode:position-summary",
+        fromCache: false,
+        complete: true,
+        bestMove: {
+          uci: "e7e5",
+          score: { kind: "cp", value: 30 },
+          numericScore: 30,
+          absoluteDelta: 0,
+          moveDelta: 0,
+          pv: ["e7e5"],
+        },
+        candidates: [
+          {
+            uci: "e7e5",
+            score: { kind: "cp", value: 30 },
+            numericScore: 30,
+            absoluteDelta: 0,
+            moveDelta: 0,
+            pv: ["e7e5"],
+          },
+        ],
+      },
+    );
+
     coordinator.updateSession(session);
     await vi.advanceTimersByTimeAsync(100);
 
     const request = engine.requests[0]!;
+    expect(request.allowBackgroundRefresh).toBe(false);
+    expect(request.maxLatencyMs).toBe(250);
     engine.emitResult(request.id, {
       requestId: request.id,
       mode: request.mode,
@@ -480,6 +518,213 @@ describe("analysis coordinator", () => {
       "e2",
     ]);
     vi.useRealTimers();
+  });
+
+  it("keeps the last visible result and surfaces degraded status when a refresh fails", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const session = createInitialSessionState({ selectedSide: "b" });
+    const seedSession = applySessionCommand(
+      session,
+      createApplyMoveCommand({ from: "e2", to: "e4" }),
+    );
+    let currentTime = 600;
+    const coordinator = new AnalysisCoordinator(
+      engine,
+      createScheduler(),
+      () => currentTime,
+    );
+
+    engine.cache.set(
+      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1|our:b|mode:position-summary",
+      {
+        requestId: "cached-position",
+        mode: "position-summary",
+        cacheKey:
+          "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1|our:b|mode:position-summary",
+        fromCache: false,
+        complete: true,
+        bestMove: {
+          uci: "e7e5",
+          score: { kind: "cp", value: 30 },
+          numericScore: 30,
+          absoluteDelta: 0,
+          moveDelta: 0,
+          pv: ["e7e5"],
+        },
+        candidates: [
+          {
+            uci: "e7e5",
+            score: { kind: "cp", value: 30 },
+            numericScore: 30,
+            absoluteDelta: 0,
+            moveDelta: 0,
+            pv: ["e7e5"],
+          },
+        ],
+      },
+    );
+
+    coordinator.updateSession(seedSession);
+    await vi.advanceTimersByTimeAsync(100);
+
+    currentTime = 1_000;
+    coordinator.updateSession(session);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const request = engine.requests.at(-1)!;
+    expect(request.allowBackgroundRefresh).toBe(true);
+    expect(request.maxLatencyMs).toBe(500);
+
+    engine.emitResult(request.id, {
+      requestId: request.id,
+      mode: request.mode,
+      cacheKey: `${request.fen}|our:${request.ourSide}|mode:${request.mode}`,
+      fromCache: true,
+      complete: true,
+      bestMove: {
+        uci: "e7e5",
+        score: { kind: "cp", value: 30 },
+        numericScore: 30,
+        absoluteDelta: 0,
+        moveDelta: 0,
+        pv: ["e7e5"],
+      },
+      candidates: [
+        {
+          uci: "e7e5",
+          score: { kind: "cp", value: 30 },
+          numericScore: 30,
+          absoluteDelta: 0,
+          moveDelta: 0,
+          pv: ["e7e5"],
+        },
+      ],
+    });
+    engine.executions.get(request.id)?.reject(new Error("worker failed"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(coordinator.getState().position.result?.bestMove?.uci).toBe("e7e5");
+    expect(coordinator.getState().position.error).toBe("worker failed");
+    expect(selectPositionStatusText(coordinator.getState().position)).toContain(
+      "degraded",
+    );
+    vi.useRealTimers();
+  });
+
+  it("preempts piece work when a new canonical position becomes current", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
+    const session = createInitialSessionState();
+    const interaction = handleInteractionPieceHover(
+      createInitialInteractionState(),
+      session,
+      "e2",
+    );
+
+    coordinator.updateSession(session);
+    coordinator.updatePieceFocus(session, interaction);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const activePieceRequest = engine.requests.find(
+      (request) => request.mode === "piece-moves",
+    )!;
+    const moved = applySessionCommand(
+      session,
+      createApplyMoveCommand({ from: "e2", to: "e4" }),
+    );
+
+    coordinator.updateSession(moved);
+
+    expect(engine.executions.get(activePieceRequest.id)?.cancelled).toBe(true);
+    expect(coordinator.getState().piece.result).toBeNull();
+    expect(selectBoardAnalysisArrows(coordinator.getState(), moved)).toEqual(
+      [],
+    );
+    vi.useRealTimers();
+  });
+
+  it("does not flood piece requests during rapid hover churn before debounce expires", async () => {
+    vi.useFakeTimers();
+    const engine = new FakeEngineService();
+    const coordinator = new AnalysisCoordinator(engine, createScheduler());
+    const session = createInitialSessionState();
+
+    coordinator.updateSession(session);
+    coordinator.updatePieceFocus(
+      session,
+      handleInteractionPieceHover(
+        createInitialInteractionState(),
+        session,
+        "b1",
+      ),
+    );
+    coordinator.updatePieceFocus(
+      session,
+      handleInteractionPieceHover(
+        createInitialInteractionState(),
+        session,
+        "g1",
+      ),
+    );
+    coordinator.updatePieceFocus(
+      session,
+      handleInteractionPieceHover(
+        createInitialInteractionState(),
+        session,
+        "e2",
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(99);
+    expect(
+      engine.requests.filter((request) => request.mode === "piece-moves"),
+    ).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const pieceRequests = engine.requests.filter(
+      (request) => request.mode === "piece-moves",
+    );
+    expect(pieceRequests).toHaveLength(1);
+    expect(pieceRequests[0]?.pieceSquare).toBe("e2");
+    vi.useRealTimers();
+  });
+
+  it("keeps piece render selectors valid when the snapshot is degraded", () => {
+    const degradedState: AnalysisSnapshot = {
+      family: "piece",
+      requestId: "piece-9",
+      mode: "piece-moves",
+      cacheKey: "fen|our:w|mode:piece-moves|piece:e2",
+      pieceSquare: "e2",
+      result: {
+        requestId: "piece-9",
+        mode: "piece-moves",
+        cacheKey: "fen|our:w|mode:piece-moves|piece:e2",
+        fromCache: true,
+        complete: true,
+        pieceMoves: [
+          {
+            uci: "e2e4",
+            moveDelta: 0,
+            opponentSecondBestDelta: {
+              numeric: 12,
+              score: { kind: "cp", value: 12 },
+            },
+          },
+        ],
+      },
+      loading: false,
+      refreshing: false,
+      fromCache: true,
+      complete: true,
+      error: "timed out",
+    };
+
+    expect(selectPieceStatusText(degradedState)).toContain("degraded");
+    expect(selectPieceBoardArrows(degradedState)).toHaveLength(1);
   });
 });
 

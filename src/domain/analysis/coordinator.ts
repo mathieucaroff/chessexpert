@@ -11,6 +11,8 @@ import {
 
 const POSITION_DEBOUNCE_MS = 100;
 const PIECE_DEBOUNCE_MS = 100;
+const BACKGROUND_REFRESH_BUDGET_MS = 500;
+const POSITION_REFRESH_STABILITY_MS = 250;
 
 function createIdleSnapshot(family: AnalysisRequestFamily): AnalysisSnapshot {
   return {
@@ -52,6 +54,10 @@ export class AnalysisCoordinator {
 
   private latestPieceContextKey: string | null = null;
 
+  private lastPositionContextChangeAt = 0;
+
+  private lastPieceContextChangeAt = 0;
+
   private requestSequence = 0;
 
   public constructor(
@@ -61,6 +67,7 @@ export class AnalysisCoordinator {
         globalThis.setTimeout(callback, delayMs),
       clearTimeout: (handle) => globalThis.clearTimeout(handle as number),
     },
+    private readonly now: () => number = () => Date.now(),
   ) {}
 
   public getState(): AnalysisCoordinatorState {
@@ -79,9 +86,13 @@ export class AnalysisCoordinator {
   }
 
   public updateSession(sessionState: SessionState): void {
+    const contextChangedAt = this.now();
     const request = buildPositionAnalysisRequest(
       sessionState,
       this.nextRequestId("position"),
+      this.engineService,
+      this.now,
+      this.lastPositionContextChangeAt,
     );
     const contextKey = buildAnalysisCacheKey(request);
 
@@ -90,6 +101,7 @@ export class AnalysisCoordinator {
     }
 
     this.latestPositionContextKey = contextKey;
+    this.lastPositionContextChangeAt = contextChangedAt;
 
     this.cancelPositionWork();
     this.resetPieceSnapshot();
@@ -127,10 +139,14 @@ export class AnalysisCoordinator {
       return;
     }
 
+    const contextChangedAt = this.now();
     const request = buildPieceAnalysisRequest(
       sessionState,
       focusSquare,
       this.nextRequestId("piece"),
+      this.engineService,
+      this.now,
+      this.lastPieceContextChangeAt,
     );
     const contextKey = buildAnalysisCacheKey(request);
 
@@ -143,6 +159,7 @@ export class AnalysisCoordinator {
     ).length;
 
     this.latestPieceContextKey = contextKey;
+    this.lastPieceContextChangeAt = contextChangedAt;
     this.cancelPieceWork();
 
     this.publishPiece({
@@ -446,6 +463,71 @@ export function selectEvaluationBarState(
   };
 }
 
+export function selectSnapshotStatusLabel(
+  snapshot: AnalysisSnapshot,
+  idleLabel: string,
+): string {
+  if (snapshot.loading) {
+    return "loading";
+  }
+
+  if (snapshot.refreshing) {
+    return "refreshing";
+  }
+
+  if (snapshot.error) {
+    return snapshot.result ? "degraded" : "error";
+  }
+
+  if (snapshot.complete) {
+    return "complete";
+  }
+
+  return idleLabel;
+}
+
+export function selectPositionStatusText(snapshot: AnalysisSnapshot): string {
+  if (snapshot.loading) {
+    return "Analyzing position...";
+  }
+
+  if (snapshot.refreshing) {
+    return snapshot.fromCache
+      ? "Refreshing cached analysis..."
+      : "Refining analysis...";
+  }
+
+  if (snapshot.error) {
+    return snapshot.result
+      ? `Analysis degraded: ${snapshot.error}`
+      : `Analysis unavailable: ${snapshot.error}`;
+  }
+
+  return snapshot.mode ?? "idle";
+}
+
+export function selectPieceStatusText(snapshot: AnalysisSnapshot): string {
+  if (snapshot.loading) {
+    return `Inspecting ${snapshot.pieceSquare ?? "piece"}...`;
+  }
+
+  if (snapshot.refreshing) {
+    return snapshot.fromCache
+      ? `Refreshing ${snapshot.pieceSquare ?? "piece"}...`
+      : `Refining ${snapshot.pieceSquare ?? "piece"}...`;
+  }
+
+  if (snapshot.error) {
+    return snapshot.result
+      ? `Piece analysis degraded: ${snapshot.error}`
+      : `Piece analysis unavailable: ${snapshot.error}`;
+  }
+
+  return snapshot.pieceSquare
+    ? `Focus: ${snapshot.pieceSquare}`
+    : "No focused piece analysis";
+}
+
 export function selectDefaultBoardArrows(
   snapshot: AnalysisSnapshot,
   sessionState: SessionState,
@@ -496,6 +578,20 @@ export function selectPieceBoardArrows(
   );
 }
 
+export function selectBoardAnalysisArrows(
+  state: AnalysisCoordinatorState,
+  sessionState: SessionState,
+): readonly Readonly<{
+  startSquare: string;
+  endSquare: string;
+  color: string;
+}>[] {
+  return [
+    ...selectDefaultBoardArrows(state.position, sessionState),
+    ...selectPieceBoardArrows(state.piece),
+  ];
+}
+
 export function selectActionableGreenReplyArrows(
   snapshot: AnalysisSnapshot,
   sessionState: SessionState,
@@ -528,17 +624,37 @@ export function selectActionableGreenReplyArrows(
 function buildPositionAnalysisRequest(
   sessionState: SessionState,
   requestId: string,
+  engineService: EngineService,
+  now: () => number,
+  lastPositionContextChangeAt: number,
 ): AnalysisRequest {
   const position = selectSessionPosition(sessionState);
   const selectedSide = selectSessionSelectedSide(sessionState);
+  const baseMode =
+    position.turn === selectedSide ? "best-trappy" : "position-summary";
+  const baseBudget = baseMode === "best-trappy" ? 400 : 250;
+  const probeRequest = {
+    id: requestId,
+    fen: position.fen,
+    ourSide: selectedSide,
+    mode: baseMode,
+    maxLatencyMs: baseBudget,
+  } satisfies AnalysisRequest;
+  const hasCachedResult = engineService.getCachedResult(probeRequest) !== null;
+  const allowBackgroundRefresh =
+    hasCachedResult &&
+    lastPositionContextChangeAt > 0 &&
+    now() - lastPositionContextChangeAt >= POSITION_REFRESH_STABILITY_MS;
 
   return {
     id: requestId,
     fen: position.fen,
     ourSide: selectedSide,
-    mode: position.turn === selectedSide ? "best-trappy" : "position-summary",
-    maxLatencyMs: position.turn === selectedSide ? 400 : 250,
-    allowBackgroundRefresh: true,
+    mode: baseMode,
+    maxLatencyMs: allowBackgroundRefresh
+      ? BACKGROUND_REFRESH_BUDGET_MS
+      : baseBudget,
+    allowBackgroundRefresh,
   };
 }
 
@@ -546,9 +662,25 @@ function buildPieceAnalysisRequest(
   sessionState: SessionState,
   pieceSquare: SessionSquare,
   requestId: string,
+  engineService: EngineService,
+  now: () => number,
+  lastPieceContextChangeAt: number,
 ): AnalysisRequest {
   const position = selectSessionPosition(sessionState);
   const selectedSide = selectSessionSelectedSide(sessionState);
+  const probeRequest = {
+    id: requestId,
+    fen: position.fen,
+    ourSide: selectedSide,
+    mode: "piece-moves",
+    pieceSquare,
+    maxLatencyMs: 250,
+  } satisfies AnalysisRequest;
+  const hasCachedResult = engineService.getCachedResult(probeRequest) !== null;
+  const allowBackgroundRefresh =
+    hasCachedResult &&
+    lastPieceContextChangeAt > 0 &&
+    now() - lastPieceContextChangeAt >= POSITION_REFRESH_STABILITY_MS;
 
   return {
     id: requestId,
@@ -556,8 +688,8 @@ function buildPieceAnalysisRequest(
     ourSide: selectedSide,
     mode: "piece-moves",
     pieceSquare,
-    maxLatencyMs: 250,
-    allowBackgroundRefresh: true,
+    maxLatencyMs: allowBackgroundRefresh ? BACKGROUND_REFRESH_BUDGET_MS : 250,
+    allowBackgroundRefresh,
   };
 }
 
