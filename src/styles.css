@@ -72,8 +72,94 @@ h2 {
   margin-top: 20px;
 }
 
+.workspace-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(280px, 0.9fr);
+  gap: 20px;
+  margin-top: 20px;
+  align-items: start;
+}
+
 .panel {
   padding: 24px;
+}
+
+.board-panel {
+  padding: 24px;
+}
+
+.board-toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: start;
+  margin-bottom: 20px;
+}
+
+.ghost-button,
+.side-button,
+.breadcrumb,
+.promotion-choice,
+.promotion-cancel {
+  border: 1px solid rgba(222, 198, 156, 0.26);
+  border-radius: 999px;
+  background: rgba(246, 239, 226, 0.06);
+  color: #f6efe2;
+  padding: 10px 16px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ghost-button:hover,
+.side-button:hover,
+.breadcrumb:hover,
+.promotion-choice:hover,
+.promotion-cancel:hover {
+  background: rgba(246, 239, 226, 0.12);
+}
+
+.board-frame {
+  position: relative;
+}
+
+.breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.breadcrumb.current,
+.side-button.active {
+  background: rgba(212, 186, 139, 0.18);
+  border-color: rgba(212, 186, 139, 0.54);
+}
+
+.promotion-menu {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 150px;
+  padding: 12px;
+  border: 1px solid rgba(222, 198, 156, 0.28);
+  border-radius: 18px;
+  background: rgba(10, 16, 14, 0.92);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.4);
+}
+
+.promotion-choice,
+.promotion-cancel {
+  border-radius: 14px;
+  text-align: left;
+}
+
+.side-selector {
+  display: flex;
+  gap: 12px;
+  margin-top: 20px;
 }
 
 dl {
@@ -108,5 +194,19 @@ ul {
   .hero-card,
   .panel {
     border-radius: 20px;
+  }
+
+  .workspace-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .board-toolbar {
+    flex-direction: column;
+  }
+
+  .promotion-menu {
+    position: static;
+    width: 100%;
+    margin-top: 16px;
   }
 }

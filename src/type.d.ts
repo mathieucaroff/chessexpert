@@ -112,3 +112,37 @@ type SessionCommand =
   | ResetToRootCommand
   | FlipSelectedSideCommand
   | CommitTwoPlyCommand;
+
+type InteractionDeviceMode = "desktop" | "phone";
+
+type InteractionDragState = Readonly<{
+  sourceSquare: SessionSquare;
+  overSquare: SessionSquare | null;
+}>;
+
+type InteractionPromotionContext = Readonly<{
+  sourceSquare: SessionSquare;
+  targetSquare: SessionSquare;
+  availablePromotions: readonly SessionPromotionPiece[];
+}>;
+
+type InteractionState = Readonly<{
+  deviceMode: InteractionDeviceMode;
+  hoveredPieceSquare: SessionSquare | null;
+  selectedPieceSquare: SessionSquare | null;
+  dragState: InteractionDragState | null;
+  pendingDestinationSquare: SessionSquare | null;
+  hoveredArrowMoveUci: string | null;
+  pendingPromotion: InteractionPromotionContext | null;
+}>;
+
+type InteractionTransition = Readonly<{
+  interactionState: InteractionState;
+  sessionCommand: SessionCommand | null;
+}>;
+
+type InteractionDropResult = Readonly<{
+  interactionState: InteractionState;
+  sessionCommand: SessionCommand | null;
+  accepted: boolean;
+}>;
