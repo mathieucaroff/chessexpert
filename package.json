@@ -1,5 +1,16 @@
 {
   "name": "chessexpert",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.2.16",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
   "dependencies": {
     "chess.js": "^1.4.0",
     "react": "^19.2.4",
@@ -9,6 +20,8 @@
     "zustand": "^5.0.12"
   },
   "devDependencies": {
+    "@types/react": "^19.2.4",
+    "@types/react-dom": "^19.2.3",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^14.6.1",
     "@typescript-eslint/eslint-plugin": "^8.58.0",
