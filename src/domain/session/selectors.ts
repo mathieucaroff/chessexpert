@@ -20,6 +20,12 @@ export function selectSessionSelectedSide(state: SessionState): SessionSide {
   return state.selectedSide;
 }
 
+export function selectSessionBoardOrientation(
+  state: SessionState,
+): SessionSide {
+  return selectSessionSelectedSide(state);
+}
+
 export function selectSessionLegalMoves(
   state: SessionState,
 ): readonly SessionLegalMove[] {
@@ -78,6 +84,12 @@ export function selectSessionTerminalStatus(
     reason: null,
     boardLocked: false,
   };
+}
+
+export function selectSessionBoardLockEligibility(
+  state: SessionState,
+): boolean {
+  return selectSessionTerminalStatus(state).boardLocked;
 }
 
 export function selectSessionBreadcrumbs(
